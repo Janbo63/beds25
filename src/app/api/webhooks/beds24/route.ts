@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
-import { bookingService } from '@/lib/zoho-service';
+import zohoClient from '@/lib/zoho';
+import { bookingService, isExternalTenantZohoRecord, ZOHO_MODULES } from '@/lib/zoho-service';
 import { addDays } from 'date-fns';
-import { beds24ToBeds25, isPaymentLifecycleStatus, mapChannelSource } from '@/lib/status-map';
+import { beds24ToBeds25, beds25ToZoho, isPaymentLifecycleStatus, mapChannelSource } from '@/lib/status-map';
 import { fetchSingleBeds24Booking } from '@/lib/beds24';
 
 export const dynamic = 'force-dynamic';
@@ -161,6 +162,107 @@ async function logWebhook(data: {
 }
 
 /**
+ * Sync ONLY Booking_status='Cancelled' to Zoho CRM for preserved website/direct
+ * bookings without overwriting Stripe, deposit, balance, guest, or channel fields.
+ */
+async function syncCancelledStatusToZoho(
+    booking: {
+        id: string;
+        zohoId?: string | null;
+        zohoBookingDealId?: string | null;
+        externalId?: string | null;
+    },
+    fallbackBeds24Id: string
+): Promise<void> {
+    if (!process.env.ZOHO_CLIENT_ID || process.env.ZOHO_CLIENT_ID === 'dummy') {
+        console.log('[Webhook] Skipping Zoho cancellation sync (CI / missing ZOHO_CLIENT_ID)');
+        return;
+    }
+
+    const statusPayload = { Booking_status: beds25ToZoho('CANCELLED') };
+    const candidateId = booking.zohoId || booking.zohoBookingDealId || undefined;
+    let resolvedZohoId = candidateId && /^\d{15,}$/.test(candidateId) ? candidateId : undefined;
+    let failedDirectId: string | undefined;
+
+    if (resolvedZohoId) {
+        try {
+            await zohoClient.updateRecord(ZOHO_MODULES.BOOKINGS, resolvedZohoId, statusPayload);
+            console.log(`[Webhook] Updated Zoho record ${resolvedZohoId} Booking_status='Cancelled'`);
+        } catch (updateErr: unknown) {
+            const msg = updateErr instanceof Error ? updateErr.message : String(updateErr);
+            if (/\b(401|403|429|500|502|503|504|OAUTH_SCOPE_MISMATCH)\b/i.test(msg)) {
+                console.warn(`[Webhook] Direct Zoho cancellation update aborted (${resolvedZohoId}):`, msg);
+                return;
+            }
+            console.warn(`[Webhook] Direct Zoho cancellation update failed for ${resolvedZohoId}, trying COQL lookup:`, msg);
+            failedDirectId = resolvedZohoId;
+            resolvedZohoId = undefined;
+        }
+    }
+
+    const cancelMatchingRows = async (rows: Array<Record<string, unknown>> | undefined, viaLabel: string) => {
+        const eligible = (rows || []).filter(
+            (r) => !isExternalTenantZohoRecord(r) && typeof r.id === 'string' && r.id.length > 0 && r.id !== failedDirectId
+        );
+        if (eligible.length > 1) {
+            console.warn(`[Webhook] Multiple Zoho Bookings records (${eligible.length}) matched ${viaLabel} — cancelling all`);
+        }
+        for (const row of eligible) {
+            const rowId = row.id as string;
+            try {
+                await zohoClient.updateRecord(ZOHO_MODULES.BOOKINGS, rowId, statusPayload);
+                if (!resolvedZohoId) resolvedZohoId = rowId;
+                console.log(`[Webhook] Found by ${viaLabel} and marked Zoho record ${rowId} Cancelled`);
+            } catch (rowErr: unknown) {
+                const msg = rowErr instanceof Error ? rowErr.message : String(rowErr);
+                console.warn(`[Webhook] Failed updating matched Zoho record ${rowId} (${viaLabel}):`, msg);
+            }
+        }
+    };
+
+    if (!resolvedZohoId) {
+        const rawB24Id = String(fallbackBeds24Id || booking.externalId || '').trim();
+        const safeB24Id = rawB24Id && !isUnresolved(rawB24Id) ? rawB24Id.replace(/[^a-zA-Z0-9_-]/g, '') : '';
+        if (safeB24Id) {
+            try {
+                const res = await zohoClient.searchRecords(
+                    `select id, Name, Property_ID, Booking_Notes from ${ZOHO_MODULES.BOOKINGS} where Beds24ID = '${safeB24Id}' limit 0, 10`
+                );
+                await cancelMatchingRows(res.data, 'Beds24ID');
+            } catch (searchErr: unknown) {
+                const msg = searchErr instanceof Error ? searchErr.message : String(searchErr);
+                console.warn('[Webhook] Zoho COQL lookup by Beds24ID failed:', msg);
+            }
+        }
+    }
+
+    if (!resolvedZohoId) {
+        const rawB25Id = String(booking.id || '').trim();
+        const safeB25Id = rawB25Id && !isUnresolved(rawB25Id) ? rawB25Id.replace(/[^a-zA-Z0-9_-]/g, '') : '';
+        if (safeB25Id) {
+            try {
+                const res = await zohoClient.searchRecords(
+                    `select id, Name, Property_ID, Booking_Notes from ${ZOHO_MODULES.BOOKINGS} where Beds25ID = '${safeB25Id}' limit 0, 10`
+                );
+                await cancelMatchingRows(res.data, 'Beds25ID');
+            } catch (searchErr: unknown) {
+                const msg = searchErr instanceof Error ? searchErr.message : String(searchErr);
+                console.warn('[Webhook] Zoho COQL lookup by Beds25ID failed:', msg);
+            }
+        }
+    }
+
+    if (resolvedZohoId && resolvedZohoId !== booking.zohoId) {
+        await prisma.booking.update({
+            where: { id: booking.id },
+            data: { zohoId: resolvedZohoId },
+        });
+    } else if (!resolvedZohoId) {
+        console.warn(`[Webhook] Could not find Zoho record to mark Cancelled for booking ${booking.id}`);
+    }
+}
+
+/**
  * POST: Webhook Handler for Beds24 Auto Actions
  */
 export async function POST(request: NextRequest) {
@@ -258,17 +360,22 @@ export async function POST(request: NextRequest) {
         let firstName = isUnresolved(guestFirstName) ? '' : (guestFirstName || '');
         let lastName = isUnresolved(guestLastName) ? '' : (guestLastName || '');
         let cleanEmail = isUnresolved(guestEmail) ? '' : (guestEmail || '');
-        const cleanReferer = isUnresolved(referer) ? 'BEDS24' : (referer || '');
-        const cleanApiSource = isUnresolved(apiSource) ? '' : (apiSource || '');
+        let cleanReferer = isUnresolved(referer) ? 'BEDS24' : (referer || '');
+        let cleanApiSource = isUnresolved(apiSource) ? '' : (apiSource || '');
 
         // Sources that should NOT be overwritten by Beds24 echo-backs
         const PRESERVED_SOURCES = ['Website', 'alpaca-site', 'WEBSITE', 'Direct', 'DIRECT'];
-        const isOwnEchoBack = cleanApiSource === 'BEDS25_DIRECT';
-        const existingSourcePreserved = existingBooking && (
-            PRESERVED_SOURCES.includes(existingBooking.source || '') || 
-            !!existingBooking.stripeDepositId || 
-            !!existingBooking.zohoBookingDealId
+        const OTA_SOURCES = ['Booking.com', 'BOOKING.COM', 'Airbnb', 'AIRBNB', 'Expedia', 'EXPEDIA', 'Agoda', 'Hostelworld', 'TripAdvisor'];
+        const hasWebsiteFinancials = !!(
+            existingBooking?.stripeDepositId ||
+            existingBooking?.stripePaymentIntentId ||
+            (existingBooking?.depositAmount && existingBooking.depositAmount > 0)
         );
+        const existingSourcePreserved = !!(existingBooking && (
+            PRESERVED_SOURCES.includes(existingBooking.source || '') ||
+            hasWebsiteFinancials ||
+            (!!existingBooking.zohoBookingDealId && !OTA_SOURCES.includes(existingBooking.source || ''))
+        ));
 
         // Fallback: if last name is missing (unresolved template), fetch from Beds24 API
         if (!lastName && bookId) {
@@ -279,12 +386,24 @@ export async function POST(request: NextRequest) {
                     if (apiBooking.lastName) lastName = apiBooking.lastName;
                     if (!firstName && apiBooking.firstName) firstName = apiBooking.firstName;
                     if (!cleanEmail && apiBooking.email) cleanEmail = apiBooking.email;
+                    if (!cleanApiSource && (apiBooking.apiSource || apiBooking.channel)) {
+                        cleanApiSource = String(apiBooking.apiSource || apiBooking.channel);
+                    }
+                    if ((!cleanReferer || cleanReferer === 'BEDS24') && apiBooking.referer) {
+                        cleanReferer = String(apiBooking.referer);
+                    }
                     console.log(`[Webhook] API fallback recovered: firstName="${firstName}" lastName="${lastName}"`);
                 }
-            } catch (apiErr: any) {
-                console.warn('[Webhook] Beds24 API fallback failed:', apiErr?.message);
+            } catch (apiErr: unknown) {
+                const msg = apiErr instanceof Error ? apiErr.message : String(apiErr);
+                console.warn('[Webhook] Beds24 API fallback failed:', msg);
             }
         }
+
+        const isOwnEchoBack = cleanApiSource === 'BEDS25_DIRECT';
+        const resolvedSource = isOwnEchoBack
+            ? 'Website'
+            : mapChannelSource(cleanApiSource, cleanReferer, cleanEmail || existingBooking?.guestEmail);
 
         const guestName = `${firstName} ${lastName}`.trim() || 'Guest';
 
@@ -298,13 +417,13 @@ export async function POST(request: NextRequest) {
             checkIn,
             checkOut,
             status: mappedStatus,
-            source: isOwnEchoBack ? 'Website' : mapChannelSource(cleanApiSource, cleanReferer),
+            source: resolvedSource,
             totalPrice: parsePrice(price),
             numAdults: parseInt(numAdult || '1') || 1,
             numChildren: parseInt(numChild || '0') || 0,
             externalId: bookId.toString(),
             isPrivate,
-            notes: `Imported via Webhook from ${mapChannelSource(cleanApiSource, cleanReferer)}`
+            notes: `Imported via Webhook from ${resolvedSource}`
         };
 
         const event = existingBooking ? 'BOOKING_UPDATE' : 'BOOKING_CREATE';
@@ -322,13 +441,13 @@ export async function POST(request: NextRequest) {
                 checkOut,
                 externalId: bookId.toString(),
                 // Preserve original source for website/direct bookings echoing back from Beds24
-                ...(existingSourcePreserved ? {} : { source: mapChannelSource(cleanApiSource, cleanReferer) }),
+                ...(existingSourcePreserved ? {} : { source: resolvedSource }),
             };
 
             // Status protection: NEVER overwrite payment lifecycle statuses from Beds24.
             // Beds24 only knows "confirmed" (1) or "cancelled" (0) — it would destroy
             // DEPOSIT_PAID, BALANCE_PENDING, FULLY_PAID, PAYMENT_FAILED tracking.
-            if (existingSourcePreserved && isPaymentLifecycleStatus(existingBooking.status)) {
+            if (isPaymentLifecycleStatus(existingBooking.status)) {
                 // Only honour cancellations from the channel
                 if (mappedStatus === 'CANCELLED') {
                     websiteSafeUpdate.status = 'CANCELLED';
@@ -361,7 +480,7 @@ export async function POST(request: NextRequest) {
                 websiteSafeUpdate.totalPrice = parsePrice(price);
                 websiteSafeUpdate.numAdults = parseInt(numAdult || '1') || 1;
                 websiteSafeUpdate.numChildren = parseInt(numChild || '0') || 0;
-                websiteSafeUpdate.notes = `Updated via Webhook from ${cleanReferer || 'Beds24'}`;
+                websiteSafeUpdate.notes = `Updated via Webhook from ${resolvedSource}`;
             }
 
             await prisma.booking.update({
@@ -369,14 +488,23 @@ export async function POST(request: NextRequest) {
                 data: websiteSafeUpdate,
             });
 
-            // Sync update to Zoho — but SKIP for website bookings to prevent
-            // mapBookingToZoho from writing null over Stripe/payment fields
+            // Sync update to Zoho — skip full sync for website bookings to prevent
+            // mapBookingToZoho from overwriting Stripe/payment fields, except for
+            // cancellations where we send a status-only update (Booking_status='Cancelled').
             if (!existingSourcePreserved) {
                 try {
                     const updatedBooking = await prisma.booking.findUnique({ where: { id: existingBooking.id } });
                     await bookingService.syncToZoho(updatedBooking, room);
-                } catch (zohoErr: any) {
-                    console.warn('[Webhook] Zoho sync failed (non-fatal):', zohoErr?.message);
+                } catch (zohoErr: unknown) {
+                    const msg = zohoErr instanceof Error ? zohoErr.message : String(zohoErr);
+                    console.warn('[Webhook] Zoho sync failed (non-fatal):', msg);
+                }
+            } else if (mappedStatus === 'CANCELLED') {
+                try {
+                    await syncCancelledStatusToZoho(existingBooking, bookId.toString());
+                } catch (zohoErr: unknown) {
+                    const msg = zohoErr instanceof Error ? zohoErr.message : String(zohoErr);
+                    console.warn('[Webhook] Zoho cancellation sync failed (non-fatal):', msg);
                 }
             } else {
                 console.log(`[Webhook] Skipping Zoho sync for website booking — data already correct in Zoho`);

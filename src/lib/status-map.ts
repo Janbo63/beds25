@@ -130,44 +130,78 @@ export function areStatusesEquivalent(beds25Status: string | undefined | null, z
  * Beds24 apiSource values: https://wiki.beds24.com/index.php/API_V2.0_apisourceids
  */
 const CHANNEL_MAP: Record<string, string> = {
-    // OTA Channels
+    // OTA Channels (names + Beds24 API v2 numeric apiSourceId codes)
     'booking': 'Booking.com',
     'booking.com': 'Booking.com',
+    '19': 'Booking.com',
     'expedia': 'Expedia',
+    '14': 'Expedia',
     'agoda': 'Agoda',
+    '10': 'Agoda',
     'airbnb': 'Airbnb',
+    '46': 'Airbnb',
     'hostelworld': 'Hostelworld',
     'tripadvisor': 'TripAdvisor',
     // Direct / Website
     'bookingpage': 'Website',
     'direct': 'Direct',
     'BEDS25_DIRECT': 'Website',
-    // Legacy / Fallbacks
-    'beds24': 'Manual',
-    'BEDS24': 'Manual',
 };
 
-export function mapChannelSource(apiSource?: string | null, referer?: string | null): string {
-    // Try apiSource first (most reliable)
-    if (apiSource) {
-        const mapped = CHANNEL_MAP[apiSource] || CHANNEL_MAP[apiSource.toLowerCase()];
-        if (mapped) return mapped;
-        // If apiSource is a known OTA keyword, capitalise it
-        if (apiSource.toLowerCase().includes('booking')) return 'Booking.com';
-        if (apiSource.toLowerCase().includes('expedia')) return 'Expedia';
-        if (apiSource.toLowerCase().includes('airbnb')) return 'Airbnb';
+export function mapChannelSource(
+    apiSource?: string | null,
+    referer?: string | null,
+    guestEmail?: string | null
+): string {
+    let hasBeds24Marker = false;
+
+    // 1. Try apiSource first (when it names a specific channel, not generic 'beds24')
+    const trimmedApi = apiSource?.trim() || '';
+    if (trimmedApi && !trimmedApi.startsWith('[')) {
+        if (trimmedApi.toLowerCase() === 'beds24') {
+            hasBeds24Marker = true;
+        } else {
+            const mapped = CHANNEL_MAP[trimmedApi] || CHANNEL_MAP[trimmedApi.toLowerCase()];
+            if (mapped) return mapped;
+            const lowerApi = trimmedApi.toLowerCase();
+            if (lowerApi.includes('booking')) return 'Booking.com';
+            if (lowerApi.includes('expedia')) return 'Expedia';
+            if (lowerApi.includes('airbnb')) return 'Airbnb';
+            if (lowerApi.includes('agoda')) return 'Agoda';
+        }
+    } else if (trimmedApi.startsWith('[')) {
+        hasBeds24Marker = true;
     }
-    // Try referer (may contain URL or channel name)
-    if (referer && referer !== 'BEDS24') {
-        const ref = referer.toLowerCase();
-        if (ref.includes('booking.com')) return 'Booking.com';
-        if (ref.includes('expedia')) return 'Expedia';
-        if (ref.includes('airbnb')) return 'Airbnb';
-        if (ref.includes('agoda')) return 'Agoda';
-        if (ref.includes('alpac') || ref.includes('zagroda')) return 'Website';
-        // Return the referer as-is if it looks like a meaningful value
-        if (referer.length > 2 && !referer.startsWith('[')) return referer;
+
+    // 2. Try referer (may contain URL, channel name, or 'BEDS24' / '[referer]')
+    const trimmedRef = referer?.trim() || '';
+    if (trimmedRef) {
+        if (trimmedRef.toLowerCase() === 'beds24' || trimmedRef.startsWith('[')) {
+            hasBeds24Marker = true;
+        } else {
+            const mappedRef = CHANNEL_MAP[trimmedRef] || CHANNEL_MAP[trimmedRef.toLowerCase()];
+            if (mappedRef) return mappedRef;
+            const ref = trimmedRef.toLowerCase();
+            if (ref.includes('booking.com') || ref === 'booking') return 'Booking.com';
+            if (ref.includes('expedia')) return 'Expedia';
+            if (ref.includes('airbnb')) return 'Airbnb';
+            if (ref.includes('agoda')) return 'Agoda';
+            if (ref.includes('alpac') || ref.includes('zagroda')) return 'Website';
+            if (trimmedRef.length > 2) return trimmedRef;
+        }
     }
-    // Fallback
+
+    // 3. Check OTA relay email domains (resolves Booking.com/Airbnb when Beds24 sends referer='BEDS24')
+    const email = guestEmail?.trim().toLowerCase() || '';
+    if (email) {
+        if (email.includes('@guest.booking.com')) return 'Booking.com';
+        if (email.includes('@guest.airbnb.com')) return 'Airbnb';
+        if (email.includes('expediapartnercentral.com') || email.includes('@expedia.')) return 'Expedia';
+    }
+
+    // 4. Generic Beds24 OTA/webhook import without a more specific channel marker
+    if (hasBeds24Marker) return 'Beds24';
+
+    // 5. True manual fallback (no Beds24 or channel markers provided)
     return 'Manual';
 }

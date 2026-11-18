@@ -34,8 +34,8 @@ class ZohoCRMClient {
     private clientId = process.env.ZOHO_CLIENT_ID || '';
     private clientSecret = process.env.ZOHO_CLIENT_SECRET || '';
     private refreshToken = process.env.ZOHO_REFRESH_TOKEN || '';
-    private accountsUrl = process.env.ZOHO_ACCOUNTS_URL || 'https://accounts.zoho.com';
-    private apiDomain = process.env.ZOHO_API_DOMAIN || 'https://www.zohoapis.com';
+    private accountsUrl = process.env.ZOHO_ACCOUNTS_URL || 'https://accounts.zoho.eu';
+    private apiDomain = process.env.ZOHO_API_DOMAIN || 'https://www.zohoapis.eu';
 
     /**
      * Get a valid access token, refreshing if necessary
@@ -67,6 +67,9 @@ class ZohoCRMClient {
         const data: ZohoTokenResponse = await response.json();
         this.accessToken = data.access_token;
         this.tokenExpiry = Date.now() + (data.expires_in * 1000);
+        if (!process.env.ZOHO_API_DOMAIN && data.api_domain) {
+            this.apiDomain = data.api_domain;
+        }
 
         return this.accessToken;
     }
@@ -157,8 +160,13 @@ class ZohoCRMClient {
             data: [data]
         });
 
-        if (response.data && response.data[0] && response.data[0].details) {
-            return { id: response.data[0].details.id, ...data };
+        const item = response?.data?.[0];
+        if (item?.status === 'error') {
+            throw new Error(`Zoho CRM error (${item.code || 'UNKNOWN'}): ${item.message || 'operation failed'}`);
+        }
+
+        if (item && item.details) {
+            return { id: item.details.id, ...data };
         }
 
         throw new Error('Failed to create record in Zoho CRM');
@@ -171,6 +179,11 @@ class ZohoCRMClient {
         const response = await this.request('PUT', `/${module}/${id}`, {
             data: [data]
         });
+
+        const item = response?.data?.[0];
+        if (item?.status === 'error') {
+            throw new Error(`Zoho CRM error (${item.code || 'UNKNOWN'}): ${item.message || 'operation failed'}`);
+        }
 
         return { id, ...data };
     }
