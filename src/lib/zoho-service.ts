@@ -32,7 +32,13 @@ export const ZOHO_MODULES = {
  */
 export function isExternalTenantZohoRecord(record: Record<string, unknown> | null | undefined): boolean {
     if (!record) return false;
-    if (record.Property_ID && record.Property_ID !== 'ZAT') return true;
+    if (
+        typeof record.Property_ID === 'string' &&
+        !/^\d+$/.test(record.Property_ID) &&
+        record.Property_ID !== 'ZAT'
+    ) {
+        return true;
+    }
     const name = String(record.Name || record.Booking_Name || record.Property_Name || '');
     const internalName = String(record.Internal_Name || '');
     const notes = String(record.Booking_Notes || '');
@@ -121,9 +127,13 @@ function toZohoDateTime(date: Date | string | null | undefined): string | null {
  * data that Zoho already holds from the original website booking.
  */
 function mapBookingToZoho(booking: any, contactId?: string, roomZohoId?: string): ZohoRecord {
+    const propertyCode = booking.propertyCode || 'ZAT';
     const record: ZohoRecord = {
-        Name: `${booking.guestName} - ${booking.roomNumber || 'Room'}`,
-        Property_ID: 'ZAT',
+        Name: propertyCode !== 'ZAT'
+            ? `[${propertyCode}] ${booking.guestName} - ${booking.roomNumber || 'Room'}`
+            : `${booking.guestName} - ${booking.roomNumber || 'Room'}`,
+        // NOTE: Do NOT send string Property_ID ("ZAT") — Zoho CRM Bookings.Property_ID is a bigint field
+        // and rejects 3-letter codes with HTTP 400 INVALID_DATA.
         Guest_Name: booking.guestName || 'Guest',
         Check_In: format(new Date(booking.checkIn), 'yyyy-MM-dd'),
         Check_Out: format(new Date(booking.checkOut), 'yyyy-MM-dd'),
@@ -379,9 +389,15 @@ export const bookingService = {
             }
         }
 
-        // 2. Create in Beds24 if this is a direct/manual booking (no externalId yet)
-        if (!bookingData.externalId) {
-            console.log('[ZohoService] Pushing new booking to Beds24...');
+        const localRoom = await prisma.room.findUnique({
+            where: { id: bookingData.roomId },
+            include: { property: true },
+        });
+        const useLegacyBeds24 = localRoom?.property?.syncMode === 'BEDS24_LEGACY';
+
+        // 2. Create in Beds24 ONLY if this property is still on BEDS24_LEGACY mode
+        if (!bookingData.externalId && useLegacyBeds24) {
+            console.log('[ZohoService] Pushing new booking to Beds24 (BEDS24_LEGACY)...');
             try {
                 const beds24Id = await createBeds24Booking(bookingData);
                 if (beds24Id) {
@@ -401,6 +417,7 @@ export const bookingService = {
         let localBooking = await prisma.booking.create({
             data: {
                 ...bookingDataForDb,
+                propertyId: bookingDataForDb.propertyId || localRoom?.propertyId || null,
                 guestId,
                 status: bookingData.status || 'CONFIRMED',
             }
@@ -408,7 +425,6 @@ export const bookingService = {
 
         // 4. Sync to Zoho CRM (non-fatal, backgroundable)
         try {
-            const localRoom = await prisma.room.findUnique({ where: { id: bookingData.roomId } });
             await bookingService.syncToZoho(localBooking, localRoom || { id: bookingData.roomId });
             const updated = await prisma.booking.findUnique({ where: { id: localBooking.id } });
             if (updated) localBooking = updated;
@@ -451,8 +467,8 @@ export const bookingService = {
             }
         }
 
-        // 3. Sync to Beds24 (update channel availability)
-        if (existing.externalId) {
+        // 3. Sync to Beds24 ONLY when property is in BEDS24_LEGACY mode
+        if (existing.externalId && existing.room?.property?.syncMode === 'BEDS24_LEGACY') {
             try {
                 await updateBeds24Booking(existing.externalId, {
                     checkIn: localBooking.checkIn,
@@ -482,7 +498,7 @@ export const bookingService = {
             include: { room: { include: { property: true } } }
         });
 
-        if (booking?.externalId) {
+        if (booking?.externalId && booking.room?.property?.syncMode === 'BEDS24_LEGACY') {
             console.log(`[ZohoService] Cancelling Beds24 booking ${booking.externalId}...`);
             try {
                 await cancelBeds24Booking(booking.externalId, booking.room?.property?.beds24RefreshToken || undefined);
@@ -564,7 +580,8 @@ export const bookingService = {
         const roomZohoId = await resolveRoomZohoId(room);
         const zohoData = mapBookingToZoho({
             ...localBooking,
-            roomNumber: room.number || room.name,
+            roomNumber: room?.number || room?.name || 'Room',
+            propertyCode: room?.property?.propertyCode || localBooking.propertyCode || 'ZAT',
         }, contactId, roomZohoId);
 
         // 3. Upsert: update if zohoId exists, search by Beds24ID, or create new
